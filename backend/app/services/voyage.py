@@ -1,6 +1,7 @@
 """航次编排领域服务：跨模块业务链路（船舶+航线→航次、租船合约→航次、航次→货物/舱单）校验。"""
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from app.services.base import BaseModuleService
@@ -9,6 +10,7 @@ from app.services.cross_module import (
     route_confirmed,
     vessel_confirmed,
 )
+from app.store import store
 
 
 class VoyageService(BaseModuleService):
@@ -49,9 +51,16 @@ class VoyageService(BaseModuleService):
     def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
         # 标记完成时触发舱单待签发
         result, msg = super().run_action(entry_id, action)
-        if result is not None and action == "标记完成":
+        if result is None:
+            return result, msg
+
+        # 签认即留痕；预警解限后的重新签认会刷新时间，供靠泊恢复闸门比对。
+        if action == "签认航次":
+            result["最近签认时间"] = datetime.now().isoformat(timespec="seconds")
+            msg = "航次已签认，签认时间已登记"
+
+        if action == "标记完成":
             from app.services.cross_module import voyage_complete_triggers_manifest
-            from app.store import store
             voyage = store.find("voyage", entry_id)
             if voyage and voyage_complete_triggers_manifest(entry_id):
                 msg = f"航次已完成，请关注舱单编制"

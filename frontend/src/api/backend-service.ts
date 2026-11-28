@@ -59,3 +59,17 @@ export async function loadOverview(): Promise<OverviewResult> {
   if (!response.ok) throw new Error('运营概览读取失败')
   return await response.json()
 }
+
+/** 靠港恢复判定：现在可以确认，还是要等航次重新签认。 */
+export async function getPortCallClearance(id: number): Promise<Record<string, unknown>> {
+  const response = await request(`/api/port_call/${id}/clearance`)
+  if (!response.ok) throw new Error('解限恢复判定读取失败')
+  return await response.json()
+}
+
+/** 已确认挂靠回查当时依据（解限回执编号、生效预警快照）。 */
+export async function getPortCallBasis(id: number): Promise<Record<string, unknown>> {
+  const response = await request(`/api/port_call/${id}/basis`)
+  if (!response.ok) throw new Error('确认依据读取失败')
+  return await response.json()
+}

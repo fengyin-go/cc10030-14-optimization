@@ -5,9 +5,30 @@
 """
 from __future__ import annotations
 
-from typing import Any, Callable
+import re
+from datetime import date as date_type, datetime
+from typing import Any
 
 from app.store import store
+
+# 仍在生效、会约束靠泊办理的预警状态（已解除不在其中）。
+ACTIVE_ALERT_STATUSES = ("待签收", "已签收")
+# 解限回执模块 key 与生效状态。
+RELEASE_MODULE = "weather_release"
+RELEASE_ACTIVE_STATUS = "生效"
+
+
+def _split_port_values(text: Any) -> list[str]:
+    """把港口/海域字段按常见分隔符拆成去重后的港口名列表。"""
+    if text is None:
+        return []
+    parts = re.split(r"[,，、;；/\s]+", str(text))
+    result: list[str] = []
+    for part in parts:
+        name = part.strip()
+        if name and name not in result:
+            result.append(name)
+    return result
 
 
 def require_entity(module: str, entity_id: str | int, label: str = "") -> dict[str, Any] | None:
@@ -110,8 +131,6 @@ def check_crew_shift_overlap(
     exclude_voyage_id: str | int | None = None,
 ) -> tuple[bool, str]:
     """同一船员不能同时在两个重叠航次中排班。"""
-    from datetime import date as date_type
-
     try:
         new_start = date_type.fromisoformat(embark_date)
         new_end = date_type.fromisoformat(disembark_date)
@@ -234,9 +253,7 @@ def charter_active_for_vessel(vessel_name: str) -> tuple[bool, str]:
 
 def crew_cert_valid_for_shift(crew_name: str) -> tuple[bool, str]:
     """船员证书过期或即将到期时不能排入新航次。"""
-    from datetime import date as date_type
-
-    today = date_type.today()
+    today = datetime.now().date()
     for cert_row in store.rows("crew_cert"):
         if str(cert_row.get("船员姓名", "")) == crew_name:
             expiry_str = str(cert_row.get("有效期至", ""))
@@ -287,6 +304,220 @@ def concurrent_voyage_modification_check(
     if voyage.get("status") != expected_status:
         return False, f"航次 {voyage_id} 状态已变更为「{voyage.get('status')}」，预期「{expected_status}」"
     return True, ""
+
+
+# ---------------------------------------------------------------------------
+# 气象预警解限 → 解限回执 → 港口挂靠恢复 的状态一致性链路
+# ---------------------------------------------------------------------------
+
+def alert_port_scope(alert: dict[str, Any]) -> list[str]:
+    """解析一份预警实际约束的港口集合。
+
+    优先读取结构化的「影响港口」字段；缺失时退回从预警海域按分隔符拆分，
+    让历史示例数据（只填了预警海域）也能参与按港校验。
+    """
+    ports = _split_port_values(alert.get("影响港口"))
+    if ports:
+        return ports
+    return _split_port_values(alert.get("预警海域"))
+
+
+def route_port_set(voyage: dict[str, Any]) -> list[str]:
+    """航次关联航线上的全部港口（起运港、目的港、经停港口）。"""
+    route = require_entity("route", voyage.get("航线编号", ""))
+    if route is None:
+        return []
+    ports: list[str] = []
+    for key in ("起运港", "目的港", "经停港口"):
+        for port in _split_port_values(route.get(key)):
+            if port not in ports:
+                ports.append(port)
+    return ports
+
+
+def alert_covers_voyage(alert: dict[str, Any], voyage: dict[str, Any]) -> bool:
+    """判断一份预警是否约束指定航次。
+
+    预警显式登记了关联航次时以航次编号为准，否则用预警港口与航线港口求交，
+    保证同一航次上的近海大雾、南港大风两份预警各自独立生效、互不替代。
+    """
+    linked = str(alert.get("关联航次", "") or "").strip()
+    if linked:
+        return linked == str(voyage.get("id"))
+    scope = alert_port_scope(alert)
+    return any(port in scope for port in route_port_set(voyage))
+
+
+def active_alerts_for_port(voyage_id: str | int, port_name: str) -> list[dict[str, Any]]:
+    """返回当前仍生效、且约束该航次该港口的气象预警。
+
+    解除后的预警状态变为「已解除」，天然不会再出现在结果里；
+    因此解除一份预警不会清掉同航次上其他港口的限制。
+    """
+    voyage = require_entity("voyage", voyage_id)
+    if voyage is None:
+        return []
+    port_name = str(port_name).strip()
+    active: list[dict[str, Any]] = []
+    for alert in store.rows("weather_alert"):
+        if alert.get("status") not in ACTIVE_ALERT_STATUSES:
+            continue
+        if port_name not in alert_port_scope(alert):
+            continue
+        if alert_covers_voyage(alert, voyage):
+            active.append(alert)
+    return active
+
+
+def release_receipt_for_alert(alert_id: str | int) -> dict[str, Any] | None:
+    """按预警编号查找其生效解限回执；重复解除只对应一份生效回执。"""
+    for receipt in store.rows(RELEASE_MODULE):
+        if str(receipt.get("预警编号", "")) == str(alert_id):
+            if receipt.get("status") == RELEASE_ACTIVE_STATUS:
+                return receipt
+    return None
+
+
+def _next_row_id(module: str) -> int:
+    rows = store.rows(module)
+    return max((int(row.get("id", 0)) for row in rows), default=0) + 1
+
+
+def ensure_release_receipt(alert: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """解除预警时幂等生成解限回执。
+
+    回执在解除瞬间冻结预警快照（类型、等级、解限港口、关联航次），
+    重复解除同一预警时直接返回已有的生效回执，不再产生第二份。
+    返回值第二项表示本次是否新生成了回执。
+    """
+    alert_id = int(alert.get("id", 0))
+    existing = release_receipt_for_alert(alert_id)
+    if existing is not None:
+        return existing, False
+
+    linked_voyage = str(alert.get("关联航次", "") or "").strip()
+    if not linked_voyage:
+        # 未显式关联航次时，按预警海域反查受影响的未完成航次。
+        affected = weather_affects_voyage(str(alert.get("预警海域", "")))
+        linked_voyage = ",".join(str(row.get("id", "")) for row in affected)
+
+    scope = alert_port_scope(alert)
+    receipt = {
+        "id": _next_row_id(RELEASE_MODULE),
+        "status": RELEASE_ACTIVE_STATUS,
+        "pending": False,
+        "abnormal": False,
+        "回执编号": f"JXF-{alert_id:04d}",
+        "预警编号": alert_id,
+        "预警类型": alert.get("预警类型", ""),
+        "预警等级": alert.get("预警等级", ""),
+        "解限港口": "、".join(scope),
+        "关联航次": linked_voyage,
+        "签发单位": alert.get("签发单位", ""),
+        "解除时间": datetime.now().isoformat(timespec="seconds"),
+        "备注说明": alert.get("备注说明", ""),
+    }
+    store.rows(RELEASE_MODULE).append(receipt)
+    return receipt, True
+
+
+def receipt_covers_port(receipt: dict[str, Any], port_name: str) -> bool:
+    """校验解限回执关联的港口是否包含本港；南港的大风未解限就不能覆盖南港。"""
+    return str(port_name).strip() in _split_port_values(receipt.get("解限港口"))
+
+
+def find_release_receipt(voyage_id: str | int, port_name: str, alert_id: str | int | None = None) -> dict[str, Any] | None:
+    """查找能支撑该航次该港口恢复办理的生效解限回执。
+
+    可指定预警编号定位某次具体解除；不指定时按航次+港口匹配，
+    并要求回执港口确实包含本港，防止拿北港的大雾回执去办南港的靠泊。
+    """
+    voyage_id = str(voyage_id)
+    port_name = str(port_name).strip()
+    for receipt in store.rows(RELEASE_MODULE):
+        if receipt.get("status") != RELEASE_ACTIVE_STATUS:
+            continue
+        if alert_id is not None and str(receipt.get("预警编号", "")) != str(alert_id):
+            continue
+        if voyage_id not in _split_port_values(receipt.get("关联航次")):
+            continue
+        if receipt_covers_port(receipt, port_name):
+            return receipt
+    return None
+
+
+def port_call_clearance_status(voyage_id: str | int, port_name: str) -> dict[str, Any]:
+    """调度员恢复靠港办理前的综合判定：现在可否确认，还是要等航次重新签认。
+
+    - 仍有生效预警且无对应生效解限回执 → 不可办理，列出阻断预警；
+    - 阻断已解除但航次尚未在解除后重新签认 → 暂不可确认，需重新签认；
+    - 阻断解除且航次已重新签认（或本港从未受限）→ 可以确认。
+    """
+    voyage = require_entity("voyage", voyage_id)
+    if voyage is None:
+        return {"can_confirm": False, "reason": f"航次 {voyage_id} 不存在", "blocking_alerts": [], "receipt": None}
+
+    blocking: list[dict[str, Any]] = []
+    matched_receipt: dict[str, Any] | None = None
+    for alert in active_alerts_for_port(voyage_id, port_name):
+        receipt = find_release_receipt(voyage_id, port_name, alert.get("id"))
+        if receipt is None:
+            blocking.append({
+                "预警编号": alert.get("id"),
+                "预警类型": alert.get("预警类型", ""),
+                "预警海域": alert.get("预警海域", ""),
+            })
+        elif matched_receipt is None:
+            matched_receipt = receipt
+
+    if blocking:
+        return {
+            "can_confirm": False,
+            "reason": "生效气象预警尚未解除，本港暂不能恢复靠泊确认",
+            "blocking_alerts": blocking,
+            "receipt": matched_receipt,
+        }
+
+    receipt = matched_receipt or find_release_receipt(voyage_id, port_name)
+    if receipt is not None:
+        signed_at = str(voyage.get("最近签认时间", "") or "")
+        re_signed = (
+            str(voyage.get("status", "")) == "已签认"
+            and bool(signed_at)
+            and signed_at >= str(receipt.get("解除时间", ""))
+        )
+        if not re_signed:
+            return {
+                "can_confirm": False,
+                "reason": "解限回执已生效，但本航次尚未在解限后重新签认，请先重新签认航次",
+                "blocking_alerts": [],
+                "receipt": receipt,
+            }
+        return {
+            "can_confirm": True,
+            "reason": "解限回执已生效且航次已重新签认，可以确认挂靠",
+            "blocking_alerts": [],
+            "receipt": receipt,
+        }
+
+    return {
+        "can_confirm": True,
+        "reason": "本港当前无生效气象预警，可以确认挂靠",
+        "blocking_alerts": [],
+        "receipt": None,
+    }
+
+
+def port_call_confirmation_basis(port_call: dict[str, Any]) -> dict[str, Any]:
+    """读取已确认挂靠当时的办理依据；依据在确认瞬间冻结，之后不再变化。"""
+    return {
+        "port_call_id": port_call.get("id"),
+        "status": port_call.get("status"),
+        "确认依据": port_call.get("确认依据", ""),
+        "解限回执编号": port_call.get("解限回执编号", ""),
+        "依据快照时间": port_call.get("依据快照时间", ""),
+        "生效预警快照": port_call.get("生效预警快照", []),
+    }
 
 
 # 10条业务链路的完整校验流水线
